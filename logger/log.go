@@ -202,6 +202,9 @@ func New(module string, color Color, writers ...io.Writer) *Logger {
 	if len(writers) > 0 {
 		out = io.MultiWriter(writers...)
 	}
+	if file := sharedLogFile(); file != nil {
+		out = io.MultiWriter(out, file)
+	}
 
 	prefix := fmt.Sprintf("%s[%s]%s ", color, module, Grey)
 	if !colorOutput {
