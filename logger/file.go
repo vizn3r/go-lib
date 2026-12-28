@@ -90,7 +90,6 @@ func (pw *plainWriter) Write(line []byte) (int, error) {
 		pw.openLogFile(today)
 	}
 
-	// The colors go first, because the highlighter also puts them into the links
 	plain := terminalCode.ReplaceAll(line, nil)
 	plain = terminalLink.ReplaceAll(plain, nil)
 

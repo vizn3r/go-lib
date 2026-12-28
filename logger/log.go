@@ -57,6 +57,8 @@ type Logger struct {
 	done   chan struct{}
 	closed bool
 
+	closeMu sync.RWMutex // Close waits until no message is being sent to logCh
+
 	printTime   bool
 	maxLogLevel LogLevel
 	sync        bool
@@ -74,16 +76,28 @@ type Logger struct {
 type LogLevel int
 
 const (
-	LevelDisabled LogLevel = iota - 1
-	LevelPrint
+	LevelPrint LogLevel = iota
 	LevelDebug
 	LevelInfo
 	LevelWarn
 	LevelError
 	LevelFatal
+	LevelDisabled // above every message, so nothing is logged
 )
 
 var loggers map[string]*Logger
+
+// Every logger, so that Fatal can flush all of them
+var (
+	allLoggers   []*Logger
+	allLoggersMu sync.Mutex
+)
+
+// The loggers share the terminal, so only one prints at a time
+var (
+	printMu     sync.Mutex
+	lastPrinted *Logger // the logger of the last line
+)
 
 var highlighters []Highlighter
 
@@ -226,6 +240,9 @@ func New(module string, color Color, writers ...io.Writer) *Logger {
 	if global {
 		loggers[module] = lg
 	}
+	allLoggersMu.Lock()
+	allLoggers = append(allLoggers, lg)
+	allLoggersMu.Unlock()
 
 	// start logger goroutine
 	if !sync {
@@ -297,13 +314,17 @@ func (lg *Logger) printer(m logMessage) {
 		return
 	}
 
+	printMu.Lock()
+	defer printMu.Unlock()
+
 	msg := m.msg
 	if lg.colorOutput {
 		msg = colorString(msg) // color the content
 	}
 
 	if lg.stackLogs {
-		if m.level == lg.lastLevel && m.msg == lg.lastMsg && lg.lastCount > 0 {
+		// Only when the last line is from this logger, else the line of another one is erased
+		if lastPrinted == lg && m.level == lg.lastLevel && m.msg == lg.lastMsg && lg.lastCount > 0 {
 			lg.lastCount++
 			fmt.Fprint(lg.l.Writer(), "\033[A\033[K")
 			msg = strings.TrimSuffix(msg, "\n") + fmt.Sprintf(" [x%d]\n", lg.lastCount)
@@ -313,6 +334,7 @@ func (lg *Logger) printer(m logMessage) {
 			lg.lastCount = 1
 		}
 	}
+	lastPrinted = lg
 
 	switch m.level {
 	case LevelInfo:
@@ -345,7 +367,6 @@ func (lg *Logger) printer(m logMessage) {
 		} else {
 			lg.l.Printf("<F>!!! %s", msg)
 		}
-		os.Exit(1)
 	default:
 		lg.l.Printf("%s", msg)
 	}
@@ -359,6 +380,9 @@ var msgPool = sync.Pool{
 
 // Log pushes a message to the log channel
 func (lg *Logger) Log(level LogLevel, v ...any) {
+	if level == LevelFatal {
+		defer lg.exit() // also when the message itself is not logged
+	}
 	if level < lg.maxLogLevel {
 		return
 	}
@@ -369,11 +393,13 @@ func (lg *Logger) Log(level LogLevel, v ...any) {
 	if !lg.colorOutput {
 		m.msg = fmt.Sprintln(v...)
 	}
-	if lg.sync {
+	lg.closeMu.RLock()
+	if lg.sync || lg.closed {
 		lg.printer(*m)
 	} else {
 		lg.logCh <- *m
 	}
+	lg.closeMu.RUnlock()
 	msgPool.Put(m)
 }
 
@@ -401,17 +427,31 @@ func (lg *Logger) Print(v ...any) {
 	lg.Log(LevelPrint, v...)
 }
 
-// Fatal pushes a message to the log channel and exits
+// Fatal logs a message, writes the waiting messages of every logger and exits
 func (lg *Logger) Fatal(v ...any) {
 	lg.Log(LevelFatal, v...)
+}
+
+// exit writes the waiting messages of every logger, this one first, and ends the program
+func (lg *Logger) exit() {
+	lg.Close()
+
+	allLoggersMu.Lock()
+	for _, other := range allLoggers {
+		other.Close()
+	}
+	os.Exit(1)
 }
 
 func Hyperlink(url string, v ...any) string {
 	return fmt.Sprintf("\033]8;;%s\033\\%s\033]8;;\033\\", url, fmt.Sprint(v...))
 }
 
-// Close the logger (flushes remaining messages)
+// Close the logger (flushes remaining messages). Later messages are printed directly
 func (lg *Logger) Close() {
+	lg.closeMu.Lock()
+	defer lg.closeMu.Unlock()
+
 	if !lg.closed {
 		close(lg.logCh)
 		<-lg.done
@@ -425,6 +465,11 @@ func ColorString(c Color, s ...any) string {
 
 // colorString applies all highlighters in order
 func colorString(s string) string {
+	// The codes of a Hyperlink stay as they are, a color inside breaks the link
+	if link := terminalLink.FindStringIndex(s); link != nil {
+		return colorString(s[:link[0]]) + s[link[0]:link[1]] + colorString(s[link[1]:])
+	}
+
 	for _, h := range highlighters {
 		s = h.Pattern.ReplaceAllStringFunc(s, func(match string) string {
 			return string(h.Color) + match + string(Reset)

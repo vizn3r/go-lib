@@ -2,7 +2,10 @@ package logger
 
 import (
 	"bytes"
+	"os"
+	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -179,5 +182,133 @@ func TestStackLogs_Toggle_Resets(t *testing.T) {
 	out := buf.String()
 	if c := strings.Count(out, "[x2]"); c != 2 {
 		t.Errorf("expected two separate [x2] groups after toggle, got %d", c)
+	}
+}
+
+func TestStackLogs_Other_Logger_Breaks(t *testing.T) {
+	var buf bytes.Buffer
+	first := newTestLogger(&buf)
+	second := newTestLogger(&buf)
+
+	first.Info("Checking guild limits")
+	second.Info("From the other logger")
+	first.Info("Checking guild limits")
+
+	if out := buf.String(); strings.Contains(out, "\033[A") {
+		t.Errorf("the line of the other logger was erased, got: %q", out)
+	}
+}
+
+func TestLevelOff(t *testing.T) {
+	t.Setenv("LOGGER_LEVEL", "off")
+	var buf bytes.Buffer
+	lg := New("TEST", Reset, &buf)
+
+	lg.Print("nothing")
+	lg.Error("nothing")
+	lg.Close()
+
+	if out := buf.String(); out != "" {
+		t.Errorf("expected no output, got: %q", out)
+	}
+}
+
+func TestLogAfterClose(t *testing.T) {
+	var buf bytes.Buffer
+	lg := New("TEST", Reset, &buf)
+
+	lg.Info("before")
+	lg.Close()
+	lg.Info("after")
+	lg.Close()
+
+	out := buf.String()
+	if !strings.Contains(out, "before") || !strings.Contains(out, "after") {
+		t.Errorf("expected both lines, got: %q", out)
+	}
+}
+
+// Many goroutines log while the logger closes, run it with -race
+func TestLogDuringClose(t *testing.T) {
+	const goroutines, messages = 8, 200
+	var buf bytes.Buffer
+	lg := New("TEST", Reset, &buf)
+	lg.stackLogs = false
+
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Go(func() {
+			for range messages {
+				lg.Info("line")
+			}
+		})
+	}
+	lg.Close()
+	wg.Wait()
+
+	if lines := strings.Count(buf.String(), "\n"); lines != goroutines*messages {
+		t.Errorf("expected %d lines, got %d", goroutines*messages, lines)
+	}
+}
+
+func TestNoColors(t *testing.T) {
+	t.Setenv("LOGGER_COLORS", "false")
+	var buf bytes.Buffer
+	lg := New("TEST", Red, &buf)
+
+	lg.SetPrintTime(false)
+	lg.Info("Loaded", "the", "state")
+	lg.Close()
+
+	if out := buf.String(); out != "[TEST] [I]   Loaded the state\n" {
+		t.Errorf("got: %q", out)
+	}
+}
+
+func TestGlobalKeepsAllLoggers(t *testing.T) {
+	t.Setenv("LOGGER_GLOBAL", "true")
+	first := New("FIRST", Reset)
+	second := New("SECOND", Reset)
+
+	if GetLogger("FIRST") != first || GetLogger("SECOND") != second {
+		t.Error("expected both loggers in the global list")
+	}
+}
+
+func TestHyperlinkIsNotColored(t *testing.T) {
+	start := "\033]8;;http://localhost:8080\033\\"
+	if result := colorString(Hyperlink("http://localhost:8080", "port 8080")); !strings.HasPrefix(result, start) {
+		t.Errorf("the link was changed: %q", result)
+	}
+}
+
+// Fatal ends the program, so the test runs itself as a second program
+func TestFatal(t *testing.T) {
+	if os.Getenv("TEST_FATAL") == "true" {
+		other := New("OTHER", Reset)
+		lg := New("TEST", Reset)
+		other.Info("waiting line")
+		lg.Fatal("last line")
+		os.Stdout.WriteString("still running")
+		os.Exit(0)
+	}
+
+	for _, level := range []string{"all", "off"} {
+		t.Run(level, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestFatal$")
+			cmd.Env = append(os.Environ(), "TEST_FATAL=true", "LOGGER_LEVEL="+level)
+			out, _ := cmd.Output()
+
+			if code := cmd.ProcessState.ExitCode(); code != 1 {
+				t.Errorf("expected exit code 1, got %d", code)
+			}
+			if strings.Contains(string(out), "still running") {
+				t.Error("the program went on after Fatal")
+			}
+			logged := strings.Contains(string(out), "waiting line") && strings.Contains(string(out), "last line")
+			if logged != (level == "all") {
+				t.Errorf("wrong output: %q", out)
+			}
+		})
 	}
 }
