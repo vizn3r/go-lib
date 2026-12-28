@@ -194,7 +194,7 @@ func New(module string, color Color, writers ...io.Writer) *Logger {
 		global = false
 	}
 
-	if global {
+	if global && loggers == nil {
 		loggers = make(map[string]*Logger)
 	}
 
@@ -234,8 +234,6 @@ func New(module string, color Color, writers ...io.Writer) *Logger {
 	if !lg.printTime {
 		lg.l.SetFlags(0)
 	} else {
-		prefix := fmt.Sprintf("%s[%s]%s ", lg.color, lg.module, Grey)
-		lg.l.SetPrefix(prefix)
 		lg.l.SetFlags(log.LstdFlags)
 	}
 
@@ -266,6 +264,11 @@ func AddHighlight(word string, color Color) {
 
 func (lg *Logger) SetPrintTime(print bool) {
 	lg.printTime = print
+	if print {
+		lg.l.SetFlags(log.LstdFlags)
+	} else {
+		lg.l.SetFlags(0)
+	}
 }
 
 func (lg *Logger) SetStackLogs(stack bool) {
@@ -361,7 +364,7 @@ func (lg *Logger) Log(level LogLevel, v ...any) {
 	m.msg = colorString(fmt.Sprintln(v...))
 
 	if !lg.colorOutput {
-		m.msg = fmt.Sprint(v...)
+		m.msg = fmt.Sprintln(v...)
 	}
 	if lg.sync {
 		lg.printer(*m)
