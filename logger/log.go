@@ -368,7 +368,13 @@ func (lg *Logger) printer(m logMessage) {
 			lg.l.Printf("<F>!!! %s", msg)
 		}
 	default:
-		lg.l.Printf("%s", msg)
+		if lg.colorOutput {
+			// The prefix ends in Grey for the timestamp: reset it, so the message has the
+			// terminal's own colour like the messages of the other levels
+			lg.l.Printf("%s%s", Reset, msg)
+		} else {
+			lg.l.Printf("%s", msg)
+		}
 	}
 }
 
